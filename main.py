@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 from playwright.async_api import async_playwright
+from control import TaskStopped, confirm_login, start_control
 
 from browser import ChapterReader, SessionExpired, apply_reader_font_size, block_purchase, discover, logged_in, normalize_font_size
 from exporter import ContentError, book_id, cached_chapter, export_epub, export_txt, save_chapter, write_json
@@ -105,6 +106,7 @@ async def download(context, chapters, book, folder, workers=2, delay=2, force_re
 
 
 async def run(args):
+    start_control()
     url = args.url or input('粘贴书籍链接：').strip()
     identifier = book_id(url)
     url = f'https://www.ciweimao.com/book/{identifier}'
@@ -124,7 +126,7 @@ async def run(args):
             await page.goto(url, wait_until='domcontentloaded')
             if not args.no_prompt:
                 print('请在工具打开的 Edge 中登录本人账号。无需填写 Cookie；登录状态仅保存在本机。')
-                await asyncio.to_thread(input, '登录完成后，在此按回车开始：')
+                await confirm_login('登录完成后，在此按回车开始：')
                 await page.goto(url, wait_until='domcontentloaded')
             if not await logged_in(page):
                 raise ContentError('尚未检测到账号登录，请运行启动脚本，在浏览器中登录后再开始。')
@@ -148,6 +150,9 @@ async def run(args):
                     force_redownload_images=args.force_redownload_images,
                 )
             write_json(output / 'failures.json', failures)
+            if failures:
+                fallback = sum(cached_chapter(folder, identifier) is not None for identifier in failures)
+                print(f'本次读取失败 {len(failures)} 章，其中 {fallback} 章使用旧缓存；详情见 failures.json。', flush=True)
             missing = 0
             if not args.txt_only:
                 path, missing = export_epub(book, chapters, folder, output, failures)
@@ -168,7 +173,7 @@ async def run(args):
                 print(f'TXT：{txt_path}\n成功 {len(chapters) - txt_missing} 章；缺失 {txt_missing} 章。', flush=True)
             if missing:
                 print('缺章已在输出文件中标注；修复登录或网络后，使用相同链接重新运行即可续传。')
-            return 2 if missing else 0
+            return 2 if missing or failures else 0
         finally:
             await context.close()
 
@@ -176,7 +181,7 @@ async def run(args):
 def main():
     try:
         return asyncio.run(run(arguments()))
-    except (KeyboardInterrupt, EOFError):
+    except (KeyboardInterrupt, EOFError, asyncio.CancelledError, TaskStopped):
         print('\n已停止，已保存章节会在下次运行时复用。')
         return 130
     except Exception as error:

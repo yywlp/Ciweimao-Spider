@@ -90,23 +90,18 @@ async def apply_reader_font_size(context, font_size):
     cookies = await context.cookies("https://www.ciweimao.com")
     original = next((c for c in cookies if c.get("name") == "bookReadTheme"), None)
     new_value = build_theme_cookie(original.get("value") if original else None, size)
-    await context.add_cookies([{
-        "name": "bookReadTheme",
-        "value": new_value,
-        "domain": original["domain"] if original and original.get("domain") else "www.ciweimao.com",
-        "path": original["path"] if original and original.get("path") else "/",
-    }])
     try:
+        await context.add_cookies([{
+            "name": "bookReadTheme",
+            "value": new_value,
+            "domain": original["domain"] if original and original.get("domain") else "www.ciweimao.com",
+            "path": original["path"] if original and original.get("path") else "/",
+        }])
         yield
     finally:
         try:
             if original is not None:
-                await context.add_cookies([{
-                    "name": "bookReadTheme",
-                    "value": original["value"],
-                    "domain": original.get("domain") or "www.ciweimao.com",
-                    "path": original.get("path") or "/",
-                }])
+                await context.add_cookies([original])
             else:
                 await context.clear_cookies(name="bookReadTheme")
         except Exception:

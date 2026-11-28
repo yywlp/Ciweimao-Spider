@@ -161,6 +161,8 @@ class CiweimaoApp(ctk.CTk):
         self.minsize(780, 680)
 
         self.process = None
+        self._stopping = False
+        self._closing = False
         self.log_queue = queue.Queue()
 
         self.mode_var = ctk.StringVar(value="txt_only")
@@ -462,6 +464,8 @@ class CiweimaoApp(ctk.CTk):
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["CIWEIMAO_GUI_CONTROL"] = "1"
+        self._stopping = False
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             self.process = subprocess.Popen(
@@ -507,10 +511,22 @@ class CiweimaoApp(ctk.CTk):
                 pass
 
     def _stop(self):
-        if self.process is not None and self.process.poll() is None:
-            self._append_log("\n[正在停止任务，已保存章节与 OCR 缓存会保留...]\n")
-            self.process.terminate()
+        if self.process is not None and self.process.poll() is None and not self._stopping:
+            self._stopping = True
+            self._append_log("\n[正在停止任务，等待恢复字号并关闭浏览器；已保存缓存会保留...]\n")
+            process = self.process
+            try:
+                process.stdin.write('STOP\n')
+                process.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            self.after(30000, lambda: self._force_stop(process))
             self.status_label.configure(text="状态：已请求停止")
+
+    def _force_stop(self, process):
+        if self.process is process and process.poll() is None:
+            self._append_log('[停止超时，强制结束进程；临时字号可能未恢复。]\n')
+            process.terminate()
 
     def _poll_queue(self):
         try:
@@ -524,19 +540,27 @@ class CiweimaoApp(ctk.CTk):
                         self.status_label.configure(text="状态：全部完成")
                         self._append_log("=== 任务完成（全部成功）===\n\n")
                     elif payload == 2:
-                        self.status_label.configure(text="状态：完成（有缺章，可续传）")
-                        self._append_log("=== 任务结束（存在缺章，可再次点击开始运行续传）===\n\n")
+                        self.status_label.configure(text="状态：完成（有失败，请重试）")
+                        self._append_log("=== 任务结束（存在缺章或读取失败，请查看日志及失败清单后重试）===\n\n")
+                    elif payload == 130:
+                        self.status_label.configure(text="状态：已停止")
+                        self._append_log("=== 任务已停止，已保存缓存可继续使用 ===\n\n")
                     else:
                         self.status_label.configure(text=f"状态：已结束（退出码 {payload}）")
                         self._append_log(f"=== 任务结束（退出码 {payload}）===\n\n")
                     self._update_controls()
+                    if self._closing:
+                        self.destroy()
+                        return
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
 
     def _on_close(self):
         if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
+            self._closing = True
+            self._stop()
+            return
         self.destroy()
 
 

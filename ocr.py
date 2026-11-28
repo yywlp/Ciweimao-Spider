@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from exporter import ContentError, book_id, export_txt, write_json
+from control import TaskStopped, check_stop, start_control
 from proofread import apply_proofread, load_replacements
 
 
@@ -192,6 +193,7 @@ def recognize_image(source, engine=None, mode="accurate"):
     ocr_engine = engine if engine is not None else get_engine(mode)[0]
     all_boxes = []
     for y_offset, pad, chunk_gray in split_into_chunks(cleaned):
+        check_stop()
         if chunk_gray.min() >= 250:
             continue
         rgb = np.stack([chunk_gray, chunk_gray, chunk_gray], axis=-1)
@@ -199,6 +201,7 @@ def recognize_image(source, engine=None, mode="accurate"):
             xs = [float(p[0]) for p in pts]
             ys = [float(p[1]) - pad + y_offset for p in pts]
             all_boxes.append((min(xs), min(ys), max(xs), max(ys), text))
+        check_stop()
     paragraphs = merge_lines_to_paragraphs(all_boxes)
     if not paragraphs:
         raise ContentError("OCR 未识别到有效正文。")
@@ -305,6 +308,7 @@ def main():
     if args.start < 1 or (args.limit is not None and args.limit < 1):
         parser.error("start 和 limit 必须为正整数。")
     try:
+        start_control()
         target = args.target or input("输入书籍 ID、链接或 output\\书籍ID 路径：").strip()
         book_dir = resolve_book_dir(target, args.output.resolve())
         catalog = json.loads((book_dir / "catalog.json").read_text(encoding="utf-8"))
@@ -327,8 +331,8 @@ def main():
         proofread_fn = lambda paras: apply_proofread(paras, replacements=replacements, normalize_punct=True)
         path, missing = export_txt(book, chapters, folder, dest_dir, failures, ocr_fn=ocr_fn, proofread_fn=proofread_fn)
         print(f"TXT：{path}\n成功 {len(chapters) - missing} 章；缺失 {missing} 章。", flush=True)
-        return 2 if missing else 0
-    except (KeyboardInterrupt, EOFError):
+        return 2 if missing or any(c['id'] in failures for c in chapters) else 0
+    except (KeyboardInterrupt, EOFError, TaskStopped):
         print("\n已停止，已识别的 OCR 缓存会在下次运行时复用。")
         return 130
     except ContentError as error:

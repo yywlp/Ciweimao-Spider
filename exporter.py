@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 from PIL import Image
+from control import check_stop
 
 
 class ContentError(ValueError):
@@ -105,12 +106,43 @@ def xhtml(title, body):
             f'<body>{body}</body></html>')
 
 
+def image_slices(image):
+    """Keep consecutive pixels intact and place boundaries between text lines."""
+    gray = image.convert('L')
+    histogram = gray.histogram()
+    background = max(range(256), key=histogram.__getitem__)
+    # Ignore faint watermarks when locating gaps, including on dark reader themes.
+    ink = gray.point(lambda value: 255 if abs(value - background) > 60 else 0)
+    target_height = max(400, round(image.width * 1.5))
+
+    def is_gap(row):
+        return ink.crop((0, row - 1, image.width, row + 1)).getbbox() is None
+
+    top = 0
+    while top < image.height:
+        check_stop()
+        bottom = min(top + target_height, image.height)
+        if bottom < image.height:
+            minimum = top + target_height // 2
+            for candidate in range(bottom, minimum, -1):
+                if is_gap(candidate):
+                    bottom = candidate
+                    break
+            else:
+                # A tall illustration may have no gap: keep it whole rather than cut ink.
+                while bottom < image.height and not is_gap(bottom):
+                    check_stop()
+                    bottom += 1
+        yield top, bottom
+        top = bottom
+
+
 def export_epub(book, chapters, folder, output, failures=None):
     """Include a visible placeholder for every missing chapter; never silently drop one."""
     failures = failures or {}
     records = [cached_chapter(folder, c["id"]) for c in chapters]
     missing = sum(r is None for r in records)
-    label = "-未完整" if missing else ""
+    label = "-未完整" if missing or any(c['id'] in failures for c in chapters) else ""
     destination = output / f'{safe_name(book["title"])}-{book["id"]}{label}.epub'
     temporary = destination.with_suffix(".epub.tmp")
     output.mkdir(parents=True, exist_ok=True)
@@ -124,9 +156,12 @@ def export_epub(book, chapters, folder, output, failures=None):
         archive.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
         archive.writestr("OEBPS/style.css", 'body{line-height:1.7}p{text-indent:2em}img{max-width:100%;height:auto}.image{text-align:center;text-indent:0;margin:0;break-inside:avoid;page-break-inside:avoid}.missing{color:#a22}')
         for index, (chapter, record) in enumerate(zip(chapters, records), 1):
+            check_stop()
             title = chapter["title"]
             filename = f"chapter-{chapter['id']}.xhtml"
             body = f'<h1>{escape(title)}</h1>'
+            if record is not None and chapter['id'] in failures:
+                body += f'<p class="missing">【使用旧缓存】本次读取失败：{escape(failures[chapter["id"]])}</p>'
             if record is None:
                 reason = failures.get(chapter["id"], "尚未下载成功，请重新运行以续传。")
                 body += f'<p class="missing">【正文缺失】{escape(reason)}</p>'
@@ -135,11 +170,11 @@ def export_epub(book, chapters, folder, output, failures=None):
             else:
                 with Image.open(folder / f'{chapter["id"]}.png') as image:
                     # Keep the original intact; smaller EPUB slices work in more readers.
-                    slice_height = max(400, round(image.width * 1.5))
-                    for part, top in enumerate(range(0, image.height, slice_height), 1):
+                    for part, (top, bottom) in enumerate(image_slices(image), 1):
+                        check_stop()
                         name = f'images/{chapter["id"]}-{part}.png'
                         buffer = io.BytesIO()
-                        image.crop((0, top, image.width, min(top + slice_height, image.height))).save(buffer, "PNG")
+                        image.crop((0, top, image.width, bottom)).save(buffer, "PNG")
                         archive.writestr(f"OEBPS/{name}", buffer.getvalue())
                         manifest.append(f'<item id="img-{index}-{part}" href="{name}" media-type="image/png"/>')
                         body += f'<div class="image"><img src="{name}" alt="{escape(title)}（{part}）"/></div>'
@@ -168,6 +203,7 @@ def export_txt(book, chapters, folder, output, failures=None, ocr_fn=None, proof
     current_volume = ""
     missing = 0
     for chapter, record in zip(chapters, records):
+        check_stop()
         volume = chapter.get("volume") or ""
         if volume and volume != current_volume:
             current_volume = volume
@@ -175,6 +211,9 @@ def export_txt(book, chapters, folder, output, failures=None, ocr_fn=None, proof
             lines.append("")
         lines.append(chapter["title"])
         lines.append("")
+        if record is not None and chapter['id'] in failures:
+            lines.append(f'【使用旧缓存】本次读取失败：{failures[chapter["id"]]}')
+            lines.append("")
         if record is None:
             missing += 1
             reason = failures.get(chapter["id"], "尚未下载成功，请重新运行以续传。")
@@ -207,7 +246,7 @@ def export_txt(book, chapters, folder, output, failures=None, ocr_fn=None, proof
         for paragraph in paragraphs:
             lines.append(f"　　{paragraph}")
         lines.append("")
-    label = "-未完整" if missing else ""
+    label = "-未完整" if missing or any(c['id'] in failures for c in chapters) else ""
     destination = Path(output) / f'{safe_name(book["title"])}-{book["id"]}{label}.txt'
     atomic_write(destination, "\n".join(lines).encode("utf-8"))
     return destination, missing
